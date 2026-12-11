@@ -4,7 +4,8 @@ Fork: https://github.com/nguyenquoctoan0310/K5-L3B-Track3-Day24-NguyenQuocToan-2
 
 ## 0. Dự đoán (viết và commit TRƯỚC khi chạy thí nghiệm)
 
-Commit dự đoán: commit "Du doan thi nghiem" (xem `git log -- report/individual/2A202604098_NguyenQuocToan.md`)
+Commit dự đoán: `2772748` ("Du doan thi nghiem", commit trước lần chạy `fault=0` đầu tiên lúc
+2026-12-11T07:19:17Z trong `results/runs.csv`)
 
 Cơ sở dự đoán:
 
