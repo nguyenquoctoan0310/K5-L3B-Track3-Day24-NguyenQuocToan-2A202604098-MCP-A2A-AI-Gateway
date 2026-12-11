@@ -247,7 +247,9 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
   - cài đặt môi trường và tải dữ liệu (Bước 0);
   - viết script khảo sát evidence của 100 case **qua MCP** (không đọc `world.json`) để rút ra luật;
   - viết `solve_case` trong `workflow.py` và `ARCHITECTURE.md`;
-  - chạy thí nghiệm, soạn báo cáo này.
+  - chạy thí nghiệm, soạn báo cáo này;
+  - viết hai bài bonus trong `advanced/` (server MCP Apps, host demo, backend và frontend AG-UI,
+    16 test), chạy demo và chụp ảnh bằng Playwright + Edge.
 
   Tôi đã đọc lại và kiểm tra:
   - các con số đối chiếu với `results/runs.csv` và `outputs/`;
@@ -260,4 +262,126 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 
 ## 6. Bonus (nếu làm)
 
-Không làm bài bonus.
+Làm cả hai bài. Code trong [`advanced/`](../../advanced/README.md) (README có cách chạy). Không sửa
+`workflow.py`.
+
+```sh
+pytest -q advanced/tests    # 16 passed: 10 MCP Apps (client in-process), 6 AG-UI
+```
+
+### 6.1 Bài 1 · MCP Apps: `advanced/case_review/`
+
+- **Server `case-review`:** `MCPServer` cùng extension `Apps` của `mcp` 2.3. Server chỉ đọc
+  `outputs/` và `traces/trace.jsonl`; chỗ ghi duy nhất là `review/flags.jsonl`.
+- **Các tool:**
+  - `review_case(case_id)` gắn `ui://case-review/review.html` (MIME `text/html;profile=mcp-app`),
+    trả `structuredContent` kèm `content` text cho host không hỗ trợ Apps.
+  - `flag_case(case_id, reason_code)` có `visibility=["app"]`, idempotent.
+  - `list_cases()` và `list_flagged()` cho model.
+- **Tiêu chí, đối chiếu với test (`advanced/tests/test_case_review.py`):**
+
+  | Tiêu chí | Test |
+  |---|---|
+  | `_meta.ui.resourceUri` / `visibility=["app"]` | `test_tools_carry_ui_meta` |
+  | `read_resource` trả HTML đúng MIME, tự chứa, không `innerHTML` | `test_ui_resource_is_mcp_app_html` |
+  | Phát hiện ref không có `tool_result_consumed` (ref chỉ được dùng ở trace của case **khác** vẫn tính là `unlinked`) | `test_review_case_detects_unlinked_ref` |
+  | Từ chối `../secrets`, `..\secrets`, chữ thường… | `test_path_traversal_rejected` (5 tham số) |
+  | Flag hai lần cùng `(case_id, reason_code)` chỉ ra 1 dòng; `outputs/` không đổi | `test_flag_case_is_idempotent_and_leaves_outputs` |
+
+- **Kết quả trên dữ liệu thật:** chạy `review_case` cho cả 100 output, số ref `unlinked` = 0, vì
+  `fetch()` trong workflow luôn ghi `tool_result_consumed` cho mỗi ref nó nhận.
+- **Demo:**
+  - Host dùng là [`dev_host`](../../advanced/case_review/dev_host.py), một host tối giản tôi tự
+    viết theo đúng giao thức trong đề, **không phải** `basic-host` của ext-apps. Nó dùng iframe
+    `sandbox="allow-scripts"`, trả lời `ui/initialize`, gửi `tool-input`/`tool-result`, proxy
+    `tools/call`, đổi kích thước theo `size-changed`, và chặn phía model gọi `flag_case`.
+  - Đã duyệt 3 case (021 có xung đột, 007 `insufficient_evidence`, 004 `refund_pending`) và đánh
+    dấu 004 là `NEEDS_HUMAN_APPROVAL` (đúng case tôi không chắc ở mục 3.3).
+  - Ảnh chụp bằng Edge qua Playwright (`advanced/demo/capture_mcp_apps.py`).
+
+![MCP Apps: L3A_MOCK_021, có data_conflicts](img/mcp-apps-1-L3A_MOCK_021.png)
+![MCP Apps: L3A_MOCK_007, insufficient_evidence](img/mcp-apps-2-L3A_MOCK_007.png)
+![MCP Apps: L3A_MOCK_004, đã flag NEEDS_HUMAN_APPROVAL; log postMessage ở cuối](img/mcp-apps-3-L3A_MOCK_004.png)
+
+- **Một lỗi gặp khi demo:** lúc đầu view báo `size-changed` theo
+  `documentElement.scrollHeight`. Con số này lớn lên theo chính iframe, nên mỗi lần host nới
+  iframe lại sinh ra một `size-changed` lớn hơn (vòng lặp). Tôi sửa bằng cách đo `<main>`.
+
+Câu hỏi thảo luận:
+
+1. **Vì sao tách server duyệt khỏi Evidence Gateway?**
+   - Hai server có quyền khác nhau. Gateway cấp `evidence_ref` và ghi audit cho key của agent.
+     Server duyệt chỉ đọc kết quả, và con người chỉ ghi flag.
+   - Nếu gộp lại, UI duyệt sẽ có đường tạo evidence mới, hoặc sửa thứ đã được audit, và audit sẽ lẫn
+     thao tác của người với của agent.
+   - Tách riêng còn cho phép server duyệt chạy offline trên `outputs/` đã nộp.
+2. **Khi nào nên để người duyệt trước khi hoàn tiền?** Theo dữ liệu của bài, nên cần người duyệt khi
+   có ít nhất một trong các điều kiện sau:
+   - `confidence` < 0,9 (ở đây là các case có `data_conflicts` với 0,87, và mọi
+     `needs_investigation`);
+   - số tiền hoàn lớn, ví dụ trên 300 BRL (047 hoàn 517,64; 083 hoàn 516,10);
+   - có `data_conflicts`;
+   - verifier đã hạ cấp kết luận;
+   - case là fallback.
+   - Các case `refund_failed` cũng nên có người duyệt, vì lệnh hoàn lại đi ra hệ thống thanh toán bên
+     ngoài.
+3. **Dữ liệu nào không được đi qua `postMessage`?**
+   - `MCP_API_KEY` hay bất kỳ token, `.env` nào.
+   - Prompt và chain-of-thought.
+   - Toàn bộ `data` của evidence (dữ liệu khách: `customer_id`, lời khiếu nại).
+   - View chỉ nhận `structuredContent` đã tóm tắt; mọi lời gọi tool đều qua host, nên host có thể
+     chặn.
+
+### 6.2 Bài 2 · AG-UI: `advanced/agui/`
+
+- **Ba lớp quan sát bọc quanh `solve_case`, không sửa code workflow:**
+  - `ObservingSource` nằm **dưới** `ResilientGateway`, nên thấy từng lần thử lỗi:
+    `CUSTOM tool_attempt_failed` và `STATE_DELTA /failed_attempts`.
+  - `ObservingGateway` nằm **trên**, biến mỗi lời gọi logic thành `TOOL_CALL_START → ARGS → END →
+    RESULT`. `RESULT` chỉ mang `{evidence_ref, domain, found}`.
+  - `ObservingTrace` vẫn ghi trace (vào file riêng `traces/agui-trace.jsonl`), đồng thời phát
+    `STEP_STARTED/FINISHED` và `STATE_DELTA add /timeline/-`.
+- **Backend:** Starlette + SSE. **Frontend:** HTML thuần, tự parse SSE và tự áp JSON Patch. Chat trả
+  lời bằng luật, chỉ từ output đã lưu theo `threadId`.
+- **Tiêu chí, đối chiếu với test (`advanced/tests/test_agui.py`):**
+
+  | Tiêu chí | Test |
+  |---|---|
+  | Thứ tự: `RUN_STARTED` đầu; đúng một `RUN_FINISHED`/`RUN_ERROR` ở cuối; `TEXT_MESSAGE` cùng `messageId`; mỗi `toolCallId` đủ START, ARGS, END, RESULT; `STEP_*` khớp `stepName` | `test_investigation_stream_respects_ordering_rules` |
+  | `STATE_SNAPSHOT` + mọi `STATE_DELTA` → `status="done"`, `output.case_id` đúng, timeline đủ `task_assigned`, `tool_result_consumed`, `handoff`, `verification_completed`, `case_finalized` | `test_snapshot_plus_deltas_rebuild_final_state` |
+  | Câu hỏi tiếp trong cùng `threadId` được trả lời từ output ("Hoàn bao nhiêu?" → 56.47); thread khác thì không | `test_follow_up_question_answered_from_output` |
+  | Solver ném `NotImplementedError` → stream kết thúc bằng `RUN_ERROR` | `test_solver_error_ends_with_run_error` |
+  | 503 ở lần thử đầu của `get_order`, `get_payments` → retry, vẫn `RUN_FINISHED` | `test_transient_fault_is_retried_and_run_completes` |
+
+- **Một chi tiết thiết kế:** shipment-agent có thể `handoff` hai lần (`SOURCE_CONFLICT_FOUND` rồi
+  `LATE_*`). Nếu mỗi handoff đều sinh `STEP_FINISHED` thì sẽ vỡ quy tắc khớp step. Vì vậy chỉ
+  handoff đầu tiên đóng step; các handoff sau chỉ hiện trong timeline.
+- **Demo:** mock-server chạy `--fault-rate 0.05`.
+  - Script `advanced/demo/capture_agui.py` chạy lần lượt các case tới khi thấy retry. 021 và 022
+    không có lần thử nào lỗi.
+  - **L3A_MOCK_046 có 3 lần thử lỗi:** `get_order` retry 1 lần, `get_policy(data_sources)` retry 2
+    lần. Run vẫn `done`: `late_delivery_seller`, hoàn 18,23 BRL.
+  - Sau đó hỏi 4 câu trong khung chat.
+
+![AG-UI: timeline L3A_MOCK_046 ở fault 0.05, cột retry](img/agui-1-timeline.png)
+![AG-UI: chat trả lời từ output](img/agui-2-chat.png)
+
+Câu hỏi thảo luận:
+
+1. **Vì sao `TOOL_CALL_RESULT` chỉ mang tóm tắt?**
+   - Frontend chỉ cần biết bằng chứng nào đã có (ref, domain, found) để hiển thị tiến trình.
+   - `data` chứa dữ liệu khách (id khách, thanh toán, địa chỉ giao), nên đẩy lên trình duyệt là lộ
+     dữ liệu không cần thiết.
+   - Kích thước stream cũng nhỏ đi.
+   - Ai cần chi tiết thì tra theo `evidence_ref` trong audit, nơi có kiểm soát quyền.
+2. **`STATE_SNAPSHOT` so với `STATE_DELTA`:**
+   - Gửi snapshot khi bắt đầu run, khi client kết nối lại hoặc mất một delta, khi cấu trúc state đổi
+     lớn, hoặc khi chuỗi delta đã dài tới mức áp lại tốn hơn gửi nguyên state.
+   - Ngoài các lúc đó thì gửi delta: timeline chỉ thêm phần tử, nên `add /timeline/-` rẻ và giữ đúng
+     thứ tự.
+3. **Người dùng đóng tab giữa chừng thì sao?**
+   - Generator SSE bị huỷ. Khối `finally` trong `investigate()` gọi `task.cancel()`, nên lần điều tra
+     dừng, không gọi thêm MCP.
+   - Evidence đã lấy vẫn nằm trong audit; trace demo dừng ở sự kiện cuối, không có `case_finalized`.
+   - Nếu muốn cho phép xem tiếp, cần lưu run theo `runId` và stream lại bằng snapshot khi client quay
+     lại. Bản hiện tại chọn huỷ, để không tốn lời gọi tới gateway.

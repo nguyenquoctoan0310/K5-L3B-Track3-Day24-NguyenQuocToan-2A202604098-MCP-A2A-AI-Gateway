@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 24 · AG-UI investigation</title>
+<style>
+  :root { --fg:#1d2330; --muted:#5f6b7a; --line:#d9dee5; --soft:#f4f6f9; --accent:#2e548a;
+          --ok:#1f7a4d; --warn:#9a6700; --bad:#b42318; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:#fff; }
+  .app { display:grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr); height:100vh; }
+  .pane { padding:14px 16px; overflow:auto; }
+  .pane + .pane { border-left:1px solid var(--line); background:var(--soft); display:flex; flex-direction:column; }
+  h1 { font-size:17px; margin:0 0 10px; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:16px 0 6px; }
+  .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  select, input, button { font:inherit; padding:5px 10px; border-radius:6px; border:1px solid var(--line); background:#fff; }
+  button { background:var(--accent); color:#fff; border-color:var(--accent); cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; border:1px solid var(--line); background:var(--soft); font-size:12px; }
+  .pill.running { color:var(--warn); } .pill.done { color:var(--ok); } .pill.error { color:var(--bad); }
+  .stats { display:flex; gap:14px; flex-wrap:wrap; margin-top:8px; color:var(--muted); font-size:13px; }
+  .stats b { color:var(--fg); font-variant-numeric:tabular-nums; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); background:var(--soft); font-weight:600; position:sticky; top:0; }
+  code { font:11.5px ui-monospace, Consolas, monospace; }
+  .retry { color:var(--warn); font-weight:600; }
+  .failed { color:var(--bad); font-weight:600; }
+  .steps span { margin:0 4px 4px 0; }
+  .steps .open { border-color:#ecd59a; background:#fdf7e6; }
+  .steps .closed { border-color:#b9e0cb; background:#eef8f2; }
+  #chat { flex:1; overflow:auto; display:flex; flex-direction:column; gap:8px; padding:4px 0 10px; }
+  .msg { padding:8px 10px; border-radius:8px; max-width:95%; white-space:pre-wrap; }
+  .msg.user { align-self:flex-end; background:var(--accent); color:#fff; }
+  .msg.assistant { align-self:flex-start; background:#fff; border:1px solid var(--line); }
+  .msg.system { align-self:center; color:var(--muted); font-size:12px; }
+  form { display:flex; gap:6px; }
+  form input { flex:1; }
+</style>
+</head>
+<body>
+<div class="app">
+  <section class="pane">
+    <h1>Timeline điều tra</h1>
+    <div class="bar">
+      <select id="case"></select>
+      <button id="run" type="button">Điều tra</button>
+      <span id="status" class="pill">idle</span>
+    </div>
+    <div class="stats">
+      <span>tool calls <b id="n-calls">0</b></span>
+      <span>lần thử lỗi (đã retry) <b id="n-failed">0</b></span>
+      <span>trace events <b id="n-events">0</b></span>
+      <span>primary_issue <b id="issue">—</b></span>
+      <span>hoàn <b id="refund">—</b></span>
+    </div>
+    <h2>Steps (STEP_STARTED / STEP_FINISHED)</h2>
+    <div id="steps" class="steps"></div>
+    <h2>Tool calls (TOOL_CALL_*)</h2>
+    <table><thead><tr><th>id</th><th>tool</th><th>args</th><th>result</th><th>retry</th></tr></thead><tbody id="calls"></tbody></table>
+    <h2>Trace timeline (STATE_DELTA /timeline/-)</h2>
+    <table><thead><tr><th>time</th><th>actor</th><th>event</th><th>target / tool</th><th>decision</th></tr></thead><tbody id="timeline"></tbody></table>
+  </section>
+  <section class="pane">
+    <h1>Chat về kết quả</h1>
+    <div id="chat"><div class="msg system">Chạy điều tra trước, rồi hỏi: “hoàn bao nhiêu?”, “ai chịu trách nhiệm?”, “bằng chứng nào?”</div></div>
+    <form id="ask"><input id="q" placeholder="Hỏi về output vừa có…" autocomplete="off"><button type="submit" id="send">Gửi</button></form>
+  </section>
+</div>
+<script>
+(() => {
+  "use strict";
+  const threadId = "thread_" + crypto.randomUUID();
+  let state = {};
+  const calls = new Map();
+  const steps = new Map();
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = String(text); if (cls) n.className = cls; return n; };
+
+  // ---- JSON Patch (add / replace / remove), applied by hand --------------------------
+  function applyPatch(doc, ops) {
+    doc = structuredClone(doc);
+    for (const op of ops) {
+      const parts = op.path.split("/").slice(1).map(p => p.replace(/~1/g, "/").replace(/~0/g, "~"));
+      const last = parts.pop();
+      let target = doc;
+      for (const p of parts) target = target[p];
+      if (op.op === "add" && Array.isArray(target)) {
+        if (last === "-") target.push(op.value); else target.splice(Number(last), 0, op.value);
+      } else if (op.op === "add" || op.op === "replace") {
+        target[last] = op.value;
+      } else if (op.op === "remove") {
+        if (Array.isArray(target)) target.splice(Number(last), 1); else delete target[last];
+      }
+    }
+    return doc;
+  }
+
+  // ---- SSE over fetch -------------------------------------------------------------------
+  async function runAgent(body, onEvent) {
+    const res = await fetch("/agent", { method: "POST", headers: { "Content-Type": "application/json", "Accept": "text/event-stream" }, body: JSON.stringify(body) });
+    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        const data = chunk.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
+        if (data) onEvent(JSON.parse(data));
+      }
+    }
+  }
+
+  // ---- rendering ----------------------------------------------------------------------------
+  function setStatus(text, cls) { const s = $("status"); s.textContent = text; s.className = "pill " + (cls || ""); }
+  function renderState() {
+    const tl = state.timeline || [];
+    $("n-events").textContent = tl.length;
+    $("n-failed").textContent = state.failed_attempts || 0;
+    const body = $("timeline"); body.replaceChildren();
+    for (const e of tl) {
+      const tr = el("tr");
+      [ (e.at || "").slice(11, 23), e.actor, e.event_type, e.target || e.tool_name || "", e.decision_code || "" ]
+        .forEach(t => tr.appendChild(el("td", t)));
+      body.appendChild(tr);
+    }
+    const out = state.output;
+    $("issue").textContent = out ? out.assessment.primary_issue : "—";
+    $("refund").textContent = out ? out.financial_resolution.recommended_refund_brl.toFixed(2) + " BRL" : "—";
+  }
+  function renderCalls() {
+    $("n-calls").textContent = calls.size;
+    const body = $("calls"); body.replaceChildren();
+    for (const [id, c] of calls) {
+      const tr = el("tr");
+      tr.appendChild(el("td", id));
+      tr.appendChild(el("td", c.name));
+      const a = el("td"); a.appendChild(el("code", c.args)); tr.appendChild(a);
+      const r = el("td"); r.appendChild(el("code", c.result || "…", c.result && c.result.includes("error") ? "failed" : "")); tr.appendChild(r);
+      tr.appendChild(el("td", c.failed ? "×" + c.failed + " retry" : "", c.failed ? "retry" : ""));
+      body.appendChild(tr);
+    }
+  }
+  function renderSteps() {
+    const box = $("steps"); box.replaceChildren();
+    for (const [name, open] of steps) box.appendChild(el("span", name, "pill " + (open ? "open" : "closed")));
+  }
+  function addMsg(role, text) { const m = el("div", text, "msg " + role); $("chat").appendChild(m); m.scrollIntoView({ block: "end" }); return m; }
+
+  const messages = new Map();
+  function handle(ev) {
+    switch (ev.type) {
+      case "RUN_STARTED": break;
+      case "STATE_SNAPSHOT": state = ev.snapshot; renderState(); break;
+      case "STATE_DELTA": state = applyPatch(state, ev.delta); renderState(); break;
+      case "STEP_STARTED": steps.set(ev.stepName, true); renderSteps(); break;
+      case "STEP_FINISHED": steps.set(ev.stepName, false); renderSteps(); break;
+      case "TOOL_CALL_START": calls.set(ev.toolCallId, { name: ev.toolCallName, args: "", result: "", failed: 0 }); renderCalls(); break;
+      case "TOOL_CALL_ARGS": calls.get(ev.toolCallId).args += ev.delta; renderCalls(); break;
+      case "TOOL_CALL_END": break;
+      case "TOOL_CALL_RESULT": calls.get(ev.toolCallId).result = ev.content; renderCalls(); break;
+      case "CUSTOM":
+        if (ev.name === "tool_attempt_failed" && calls.has(ev.value.toolCallId)) { calls.get(ev.value.toolCallId).failed += 1; renderCalls(); }
+        break;
+      case "TEXT_MESSAGE_START": messages.set(ev.messageId, addMsg("assistant", "")); break;
+      case "TEXT_MESSAGE_CONTENT": messages.get(ev.messageId).textContent += ev.delta; break;
+      case "TEXT_MESSAGE_END": break;
+      case "RUN_FINISHED": setStatus(state.status === "done" ? "done" : "idle", "done"); break;
+      case "RUN_ERROR": setStatus("error", "error"); addMsg("system", "RUN_ERROR: " + ev.message); break;
+    }
+  }
+
+  async function investigate() {
+    const caseId = $("case").value;
+    state = {}; calls.clear(); steps.clear(); renderState(); renderCalls(); renderSteps();
+    setStatus("running", "running"); $("run").disabled = true;
+    addMsg("system", "Điều tra " + caseId + "…");
+    try {
+      await runAgent({ threadId, runId: "run_" + crypto.randomUUID(), state: {}, messages: [], tools: [], context: [], forwardedProps: { caseId } }, handle);
+    } catch (err) { setStatus("error", "error"); addMsg("system", "Lỗi: " + err.message); }
+    finally { $("run").disabled = false; }
+  }
+
+  async function ask(ev) {
+    ev.preventDefault();
+    const q = $("q").value.trim(); if (!q) return;
+    $("q").value = ""; addMsg("user", q);
+    try {
+      await runAgent({ threadId, runId: "run_" + crypto.randomUUID(), state: {}, tools: [], context: [], forwardedProps: {},
+                       messages: [{ id: "u_" + crypto.randomUUID(), role: "user", content: q }] }, handle);
+    } catch (err) { addMsg("system", "Lỗi: " + err.message); }
+  }
+
+  fetch("/cases").then(r => r.json()).then(d => {
+    for (const c of d.cases) $("case").appendChild(el("option", c));
+    const pick = new URLSearchParams(location.search).get("case");
+    if (pick) $("case").value = pick;
+  });
+  $("run").addEventListener("click", investigate);
+  $("ask").addEventListener("submit", ask);
+  window.__agui = { investigate, ask: (q) => { $("q").value = q; return ask(new Event("submit")); } };
+})();
+</script>
+</body>
+</html>

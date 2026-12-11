@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Dev host · case-review (MCP Apps)</title>
+<style>
+  body { margin:0; font:14px/1.45 system-ui, "Segoe UI", sans-serif; background:#eef1f5; color:#1d2330; }
+  .top { display:flex; gap:10px; align-items:center; padding:10px 16px; background:#1a3355; color:#fff; }
+  .top b { font-weight:600; }
+  select, button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid #c8d0db; }
+  button { background:#2e548a; color:#fff; border-color:#2e548a; cursor:pointer; }
+  .chat { max-width:1020px; margin:14px auto; }
+  .bubble { background:#fff; border:1px solid #d9dee5; border-radius:10px; padding:10px 12px; margin-bottom:10px; }
+  .bubble pre { margin:6px 0 0; white-space:pre-wrap; font:12px ui-monospace, Consolas, monospace; color:#5f6b7a; }
+  iframe { width:100%; border:1px solid #d9dee5; border-radius:10px; background:#fff; height:200px; display:block; }
+  #log { font:11px ui-monospace, Consolas, monospace; color:#5f6b7a; max-height:90px; overflow:auto; }
+</style>
+</head>
+<body>
+<div class="top"><b>Dev MCP Apps host</b> · server <code>case-review</code>
+  <select id="case"></select><button id="review" type="button">review_case</button>
+  <span id="state"></span></div>
+<div class="chat">
+  <div class="bubble"><b>Model → tools/call review_case</b><pre id="text">(chưa gọi)</pre></div>
+  <iframe id="app" sandbox="allow-scripts" title="case-review app"></iframe>
+  <div class="bubble"><b>postMessage log</b><div id="log"></div></div>
+</div>
+<script>
+(() => {
+  "use strict";
+  const frame = document.getElementById("app");
+  let html = null, toolInput = null, toolResult = null, ready = false;
+  const log = (s) => { const d = document.createElement("div"); d.textContent = s; const l = document.getElementById("log"); l.appendChild(d); l.scrollTop = l.scrollHeight; };
+  const send = (msg) => frame.contentWindow.postMessage(Object.assign({ jsonrpc: "2.0" }, msg), "*");
+
+  async function post(url, body) {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return r.json();
+  }
+  function deliver() {
+    if (!ready || !toolResult) return;
+    send({ method: "ui/notifications/tool-input", params: { arguments: toolInput } });
+    send({ method: "ui/notifications/tool-result", params: toolResult });
+    log("host → view: tool-input, tool-result");
+  }
+
+  window.addEventListener("message", async (event) => {
+    if (event.source !== frame.contentWindow) return;
+    const m = event.data || {};
+    log("view → host: " + (m.method || ("response " + m.id)));
+    if (m.method === "ui/initialize") {
+      send({ id: m.id, result: { protocolVersion: "2026-01-26", hostInfo: { name: "day24-dev-host", version: "1.0.0" },
+                                 hostCapabilities: { serverTools: {} }, hostContext: { theme: "light", displayMode: "inline" } } });
+    } else if (m.method === "ui/notifications/initialized") {
+      ready = true; deliver();
+    } else if (m.method === "tools/call") {
+      const r = await post("/app/call", m.params || {});
+      if (r.error) send({ id: m.id, error: r.error }); else send({ id: m.id, result: r.result });
+      log("host → view: tools/call result");
+    } else if (m.method === "ui/notifications/size-changed") {
+      frame.style.height = Math.min(Math.max(m.params.height + 2, 120), 4000) + "px";  // +2: iframe border
+    }
+  });
+
+  async function review() {
+    const caseId = document.getElementById("case").value;
+    toolInput = { case_id: caseId };
+    const r = await post("/model/call", { name: "review_case", arguments: toolInput });
+    toolResult = r.result;
+    document.getElementById("text").textContent = (toolResult.content || []).map(c => c.text).join("\n");
+    ready = false;
+    if (!html) {
+      const res = await (await fetch("/resource")).json();
+      if (res.mimeType !== "text/html;profile=mcp-app") throw new Error("bad MIME " + res.mimeType);
+      html = res.html;
+    }
+    frame.srcdoc = html;            // fresh view per tool call
+    document.getElementById("state").textContent = caseId;
+  }
+
+  post("/model/call", { name: "list_cases", arguments: {} }).then(r => {
+    const sel = document.getElementById("case");
+    for (const c of r.result.structuredContent.cases) {
+      const o = document.createElement("option"); o.value = c.case_id; o.textContent = c.case_id + " · " + c.primary_issue; sel.appendChild(o);
+    }
+    const pick = new URLSearchParams(location.search).get("case");
+    if (pick) { sel.value = pick; review(); }
+  });
+  document.getElementById("review").addEventListener("click", review);
+  window.__host = { review: (cid) => { document.getElementById("case").value = cid; return review(); } };
+})();
+</script>
+</body>
+</html>
